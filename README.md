@@ -1,143 +1,170 @@
-﻿# Predictive Maintenance API on Google Kubernetes Engine
+﻿# Predictive Maintenance Retraining Pipeline on Cloud Composer
 
-The predictive maintenance model from my [Cloud Run lab](https://github.com/jaira26/predictive-maintenance-cloudrun), redeployed on Google Kubernetes Engine (GKE) Autopilot with health probes, zero-downtime rolling updates, rollback, and CPU-based autoscaling.
+An Apache Airflow pipeline on Google Cloud Composer that retrains the predictive maintenance model from my [Cloud Run lab](https://github.com/jaira26/predictive-maintenance-cloudrun) and [GKE lab](https://github.com/jaira26/predictive-maintenance-gke) on a schedule, validates the data first, and only promotes a new model if it passes a quality gate.
 
-Built for the Kubernetes lab of the MLOps course at Northeastern University. It reuses the exact container image from the Cloud Run lab (Artifact Registry), so the comparison between the two platforms is apples to apples.
+Built for the Cloud Composer lab of the MLOps course at Northeastern University. The lab's introductory DAG (a BashOperator and a PythonOperator) is extended into a full ML retraining pipeline.
 
 ## What this lab adds
 
-- **Deployment** with 2 replicas, readiness and liveness probes on `/health`, and fixed resource requests and limits
-- **LoadBalancer Service** exposing the API on port 80
-- **Horizontal Pod Autoscaler** scaling between 2 and 4 replicas at 60% CPU
-- **Zero-downtime rolling update** from v1 to v2, plus a rollback
-- **In-cluster load test** demonstrating scale-up and scale-down
-- **Cloud Run vs GKE comparison** based on running the same image on both
+- **Data sensor:** waits for the training CSV to exist in Cloud Storage before doing any work
+- **Data validation:** schema, nulls, product types, value ranges, label values, and failure rate are checked; bad data stops the run
+- **Retraining:** the same random forest and engineered features used by the deployed API
+- **Quality gate with branching:** a new model is published only if F1 and recall clear thresholds and F1 does not drop more than 0.02 against the current model
+- **Model registry in Cloud Storage:** every run writes its own artifacts, and approved models are promoted to `models/latest/` with a version history
+- **Runtime parameters:** data file and thresholds can be changed per run from the Airflow UI or CLI, without editing code
+- **Unit tests** for validation, training, and gate logic that run locally without Airflow or GCP
 
 ## Architecture
 
 ~~~
-Artifact Registry (model-api:v1, v2)
+gs://pm-cloudrun-jaira-pm-data/data/ai4i2020.csv
         |
-GKE Autopilot cluster (us-east1)
+Cloud Composer 3 (Airflow 2.11, us-east1, small)
         |
-Deployment: model-api (2-4 pods, probes on /health)
+start -> wait_for_data -> validate_data -> train_model -> quality_gate
+                                                              |
+                                              publish_model  or  reject_model
+                                                              |
+                                                      pipeline_summary
         |
-Service: LoadBalancer (port 80 -> container 8080)
-        |
-HPA: scales on CPU (target 60%)
+gs://pm-cloudrun-jaira-pm-data/runs/<timestamp>/   (every run)
+gs://pm-cloudrun-jaira-pm-data/models/latest/      (approved models only)
 ~~~
 
-## The model
+| Task | Operator | What it does |
+|---|---|---|
+| `start` | BashOperator | Logs the run ID, data path, and F1 threshold |
+| `wait_for_data` | GCSObjectExistenceSensor | Waits up to 10 minutes for the CSV, in reschedule mode so it does not hold a worker slot |
+| `validate_data` | PythonOperator | Runs data checks and writes `validation.json`; no retries, since bad data will not fix itself |
+| `train_model` | PythonOperator | Trains the model, writes `model.joblib` and `metrics.json` |
+| `quality_gate` | BranchPythonOperator | Compares against thresholds and the current model, writes `gate_decision.json`, picks a branch |
+| `publish_model` | PythonOperator | Copies the model and metrics to `models/latest/` and appends to `models/history.json` |
+| `reject_model` | PythonOperator | Logs why the model was rejected; `models/latest/` is untouched |
+| `pipeline_summary` | PythonOperator | Writes `summary.json`; runs after whichever branch was taken |
 
-A random forest predicting machine failure from sensor readings (AI4I 2020 dataset), with physics-based engineered features (power, strain, temperature difference). Failure-class results: precision 0.95, recall 0.82, F1 0.88. Full details on the model, features, and API are in the [Cloud Run repo](https://github.com/jaira26/predictive-maintenance-cloudrun).
+The DAG runs `@weekly` with `catchup=False` and `max_active_runs=1`.
 
-Endpoints: `GET /health`, `GET /model-info`, `POST /predict`, `GET /docs`.
-
-## Kubernetes manifests
+## Repository layout
 
 | File | Purpose |
 |---|---|
-| `k8s/deployment.yaml` | 2 replicas, rolling update strategy, probes, resources |
-| `k8s/service.yaml` | External LoadBalancer |
-| `k8s/hpa.yaml` | CPU autoscaling, 2 to 4 replicas |
-| `loadtest/load-generator.yaml` | In-cluster load test pod (kept separate so it never deploys by accident) |
+| `dags/pm_retraining_dag.py` | DAG definition, task callables, and runtime parameters |
+| `dags/pm_tasks.py` | Validation, training, gate logic, and Cloud Storage helpers |
+| `dags/pm_features.py` | Feature engineering, identical to `app/features.py` in the API so training and serving cannot drift |
+| `scripts/make_bad_data.py` | Creates a corrupted copy of the dataset to test validation |
+| `tests/test_pm_tasks.py` | 8 unit tests on synthetic data |
 
-Key settings:
+Pipeline logic is kept in plain functions separate from Airflow and Cloud Storage, so it can be tested on a laptop in seconds.
 
-- **Readiness probe:** a pod receives no traffic until `/health` responds. On first deploy, pods showed `Running 0/1` for about 30 seconds before becoming `1/1` and receiving traffic.
-- **Liveness probe:** Kubernetes restarts a pod if `/health` stops responding.
-- **`maxUnavailable: 0`, `maxSurge: 1`:** during updates, a new pod must be ready before an old one is removed.
-- **Requests equal to limits (250m CPU, 512Mi):** Autopilot bills on requests, so this keeps cost predictable.
+## Runtime parameters
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `data_bucket` | `pm-cloudrun-jaira-pm-data` | Bucket holding data and models |
+| `data_object` | `data/ai4i2020.csv` | Training file |
+| `f1_threshold` | 0.80 | Minimum F1 on the failure class |
+| `recall_threshold` | 0.75 | Minimum recall on the failure class |
+| `max_f1_drop` | 0.02 | Largest allowed F1 drop vs the current model |
 
 ## Results
 
-### Rolling update (v1 to v2)
+The DAG was triggered three times to exercise each path through the pipeline. Test set: 2,000 rows (stratified 80/20 split), 68 failures.
 
-v2 adds a `version` field to `/health` and `/model-info`. A monitor polled `/health` twice per second during the rollout. Traffic switched from v1 to v2 with no failed requests: the monitor never returned an error. The rollout log confirms the order: one new replica came up before any old replica terminated.
+| Run | Parameters | Outcome | F1 | Recall | Published |
+|---|---|---|---|---|---|
+| `run1_default` | defaults | Success, published | 0.8819 | 0.8235 | Yes |
+| `run2_f1_095` | `f1_threshold: 0.95` | Success, rejected by gate | 0.8819 | 0.8235 | No |
+| `run3_bad_data` | `data_object: data/ai4i2020_bad.csv` | Failed at validation | n/a | n/a | No |
 
-![Rolling update](docs/rollout.png)
+### Run 1: default parameters
 
-### Rollback
+Validation passed (10,000 rows, failure rate 3.39%, no nulls or out-of-range values). The model scored precision 0.9492, recall 0.8235, F1 0.8819, matching the model deployed in the Cloud Run and GKE labs. With no existing model to compare against, the gate passed, `publish_model` ran, and `reject_model` was skipped.
 
-`kubectl rollout undo` reverted to v1 with no failed requests, without rebuilding anything. The manifest was then re-applied to return to v2, so the cluster matches the repo.
+### Run 2: raised F1 threshold
 
-![Rollback](docs/rollback.png)
+Same data and model, but with the F1 threshold raised to 0.95. The gate returned `F1 0.8819 below threshold 0.95`, so the `reject_model` branch ran and `publish_model` was skipped. `models/latest/` and `models/history.json` were left unchanged. The run still succeeds: rejecting a model is a normal outcome, not an error.
 
-### Autoscaling
+### Run 3: corrupted data
 
-An in-cluster load generator ran 8 parallel request loops against `/predict` through the Service's internal DNS name.
+`scripts/make_bad_data.py` blanked 50 tool wear values and set 50 air temperatures to 1000 K. Validation caught both problems and stopped the pipeline before training:
 
-| CPU (target 60%) | Replicas | What happened |
-|---|---|---|
-| 1% | 2 | Idle baseline |
-| 64% | 2 | No scaling: within the HPA's 10% tolerance band |
-| 70% | 3 | First scale-up |
-| 67% | 4 | Second scale-up, reached maxReplicas |
-| 1% (load stopped) | 4 | Held during the scale-down stabilization window |
-| 1% | 3, then 2 | Stepped down to minReplicas about 5 minutes after load stopped |
+~~~
+Null values found: {'Tool wear [min]': 50}; Values outside expected ranges: {'Air temperature [K]': 50}
+~~~
 
-![HPA scale-up](docs/hpa-scale-up.png)
-![HPA scale-down](docs/hpa-scale-down.png)
+All downstream tasks were marked `upstream_failed`. Only `validation.json` was written for this run, recording the error, so a failed run still leaves a record of why it failed.
 
-Two behaviors worth noting. The HPA did not react the instant CPU crossed 60%: its default 10% tolerance prevents scaling on small fluctuations. And scale-down is deliberately slower than scale-up, so the deployment does not flap if traffic returns.
+### Files written
 
-Load test limitation: CPU stayed near 67% even at 4 replicas, likely because the single load generator pod (250m CPU) was itself the bottleneck. A distributed load test would push the service harder.
+~~~
+gs://pm-cloudrun-jaira-pm-data/
+  runs/20261203T231039/   validation, metrics, model, gate_decision, summary   (run 1)
+  runs/20261203T231544/   validation, metrics, model, gate_decision, summary   (run 2)
+  runs/20261203T231941/   validation                                           (run 3)
+  models/latest/          model.joblib, metrics.json                           (from run 1)
+  models/history.json     one entry: version 20261203T231039, F1 0.8819
+~~~
 
-## Cloud Run vs GKE
+## Design decisions
 
-Same image, same model, two platforms:
-
-| | Cloud Run | GKE Autopilot |
-|---|---|---|
-| Scaling | Request-based, scales to zero | HPA on CPU, minimum 2 pods |
-| Idle cost | Zero | Pods and load balancer billed continuously |
-| Cold starts | Yes, after idle periods | No, minimum replicas stay warm |
-| Deploy effort | One command | Manifests for deployment, service, autoscaler |
-| Control | Limited | Full: probes, rollout strategy, resources, scheduling |
-| Rollback | Shift traffic to a previous revision | `kubectl rollout undo` |
-| HTTPS | Automatic | Plain HTTP unless an Ingress and certificate are added |
-
-**When to use which:** Cloud Run fits a single stateless service with spiky or low traffic, where scale-to-zero and zero operations matter most. GKE fits when you run many services together, have steady traffic, or need control over rollouts, probes, scheduling, or networking.
+- **Validation fails loudly, rejection does not.** Bad data raises an error and fails the run, because something upstream is broken and someone should look. A model that misses the bar is a normal outcome, so the run succeeds and records the reasons.
+- **Champion comparison, not just fixed thresholds.** A model can clear 0.80 F1 and still be worse than what is already deployed. The `max_f1_drop` check prevents a silent regression.
+- **Every run is kept.** Artifacts go to a timestamped folder whether or not the model is published, so any run can be audited or rolled back to.
+- **Shared feature code.** `pm_features.py` is the same module the API uses, which avoids training-serving skew.
+- **Reschedule-mode sensor.** The sensor releases its worker slot between checks, which matters on a small environment.
 
 ## Reproduce
 
-Prerequisites: gcloud CLI with `kubectl` and `gke-gcloud-auth-plugin`, a GCP project with billing, and the image in Artifact Registry (see the Cloud Run repo).
+Prerequisites: gcloud CLI, a GCP project with billing, and Python 3.
+
+Run the unit tests locally:
 
 ~~~
-gcloud services enable container.googleapis.com
-gcloud container clusters create-auto pm-cluster --region us-east1
-gcloud container clusters get-credentials pm-cluster --region us-east1
-
-kubectl apply -f k8s/
-kubectl get pods
-kubectl get svc model-api
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
 ~~~
 
-Rolling update and rollback:
+Set up data and a service account:
 
 ~~~
-kubectl apply -f k8s/deployment.yaml
-kubectl rollout status deployment/model-api
-kubectl rollout history deployment/model-api
-kubectl rollout undo deployment/model-api
+gcloud services enable composer.googleapis.com
+gcloud storage buckets create gs://pm-cloudrun-jaira-pm-data --location=us-east1
+gcloud storage cp data/ai4i2020.csv gs://pm-cloudrun-jaira-pm-data/data/ai4i2020.csv
+python scripts/make_bad_data.py data/ai4i2020.csv data/ai4i2020_bad.csv
+gcloud storage cp data/ai4i2020_bad.csv gs://pm-cloudrun-jaira-pm-data/data/ai4i2020_bad.csv
+
+gcloud iam service-accounts create composer-sa
+gcloud projects add-iam-policy-binding pm-cloudrun-jaira --member=serviceAccount:composer-sa@pm-cloudrun-jaira.iam.gserviceaccount.com --role=roles/composer.worker
+gcloud projects add-iam-policy-binding pm-cloudrun-jaira --member=serviceAccount:composer-sa@pm-cloudrun-jaira.iam.gserviceaccount.com --role=roles/storage.objectAdmin
 ~~~
 
-Load test:
+Create the environment (about 25 minutes) and deploy the DAG:
 
 ~~~
-kubectl apply -f loadtest/load-generator.yaml
-kubectl get hpa model-api -w
-kubectl delete pod load-generator
+gcloud composer environments create pm-composer --location=us-east1 --image-version=composer-3-airflow-2.11.1-build.29 --environment-size=small --service-account=composer-sa@pm-cloudrun-jaira.iam.gserviceaccount.com
+gcloud composer environments update pm-composer --location=us-east1 --update-pypi-package="scikit-learn==1.9.1"
+gcloud composer environments describe pm-composer --location=us-east1 --format="value(config.dagGcsPrefix)"
+gcloud storage cp dags/*.py <dagGcsPrefix>/
 ~~~
 
-Cleanup (the cluster bills while it exists):
+Trigger the three runs:
 
 ~~~
-kubectl delete -f k8s/
-gcloud container clusters delete pm-cluster --region us-east1
+gcloud composer environments run pm-composer --location=us-east1 dags trigger -- pm_retraining_pipeline -r run1_default
+gcloud composer environments run pm-composer --location=us-east1 dags trigger -- pm_retraining_pipeline -r run2_f1_095 -c '{"f1_threshold": 0.95}'
+gcloud composer environments run pm-composer --location=us-east1 dags trigger -- pm_retraining_pipeline -r run3_bad_data -c '{"data_object": "data/ai4i2020_bad.csv"}'
 ~~~
 
-The cluster has been deleted after the lab to stop billing, so there is no live endpoint for this repo. The [Cloud Run deployment](https://model-api-633970234530.us-east1.run.app/docs) of the same model remains live.
+Cleanup (the environment bills hourly while it exists, and its bucket is not deleted with it):
+
+~~~
+gcloud composer environments delete pm-composer --location=us-east1
+gcloud storage rm -r gs://<environment bucket>
+~~~
+
+The environment and its bucket were deleted after the lab to stop billing. The data bucket with the run artifacts and the published model was kept.
 
 ## Author
 
